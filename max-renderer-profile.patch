@@ -1,0 +1,729 @@
+--- a/apps/darner/src/play.rs
++++ b/apps/darner/src/play.rs
+@@ -1186,6 +1186,11 @@
+     }
+     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+     set("DARNER_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
++    // FurrVI MAX engine defaults. The loaded settings and --set can still
++    // turn each one off for troubleshooting or a direct comparison.
++    set("DARNER_SEND_BESIDE", "1");
++    set("DARNER_SWEEP_OFF_THREAD", "1");
++    set("DARNER_PREPARE_HEAP_REFRESH", "1");
+     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("DARNER_MENU_")) {
+         if k == "DARNER_TEXTURE_ROOM_PERCENT" {
+             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
+--- a/crates/darner-gpu/src/host.rs
++++ b/crates/darner-gpu/src/host.rs
+@@ -6107,6 +6107,7 @@
+     writes: Vec<(usize, crate::queue::Written, usize)>,
+     /// Published ([`split_send`]): what the thread that sends it does.
+     handoff: Option<Box<Handoff>>,
++    lock_acquired: Option<std::time::Instant>,
+ }
+
+ /// Whether the descriptor slots a published submission's steps on the card
+@@ -10943,7 +10944,7 @@
+     pub(crate) fn execute(&self, runs: &[&HostList]) {
+         // Behind what the title's queues were given before it.
+         crate::queue::before_sync();
+-        let _ = self.submit(runs, &[], false, false);
++        let _ = self.submit(runs, &[], false, false, false);
+     }
+
+     /// Runs a closed internal upload-only host list synchronously without
+@@ -10951,7 +10952,7 @@
+     /// when invoked from `DARNER_THIN=1` worker threads. Settles in-flight
+     /// GPU work and waits for the upload list's fence before returning.
+     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
+-        let _ = self.submit(&[list], &[], false, false);
++        let _ = self.submit(&[list], &[], false, false, false);
+     }
+
+     /// Probe only (`upscaler-check --combined`, `DARNER_CHECK_SR_ASYNC=1`):
+@@ -11023,7 +11024,7 @@
+         let apart = split_send() || behind_present;
+         let sent = {
+             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+-            self.submit(&runs, parts, true, apart)
++            self.submit(&runs, parts, true, apart, true)
+         };
+         let Some((mut submitted, sent)) = sent else {
+             // (Not reached: a submission sent ahead always comes back.)
+@@ -11072,6 +11073,7 @@
+             LINE_MOVED.notify_one();
+         }
+         drop(submitted);
++        note_submit_hold(sent.lock_acquired);
+         // Published or relay with `DARNER_ASYNC_LAND` (default on): the helper
+         // thread resets landed lists and buries retired objects on every landing
+         // poke ([`late_helper`]), keeping ~2.3-3.8 ms/frame of command-allocator
+@@ -11094,7 +11096,7 @@
+     /// it ran and was waited for after all.
+     fn execute_own(&self, list: &HostList) -> u64 {
+         late_threads();
+-        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
++        let Some((submitted, sent)) = self.submit(&[list], &[], true, false, false) else {
+             return 0;
+         };
+         let number = sent.number;
+@@ -11121,6 +11123,7 @@
+         LINE_MOVED.notify_one();
+         RELAY_MOVED.notify_one();
+         drop(submitted);
++        note_submit_hold(sent.lock_acquired);
+         number
+     }
+
+@@ -11505,6 +11508,7 @@
+         parts: &[usize],
+         late: bool,
+         publish: bool,
++        detached: bool,
+     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+         // With `DARNER_COMING_AT_SUBMIT=1`, what the heap pass beside the
+         // recording finds is waited for here, ahead of the submission lock,
+@@ -11517,13 +11521,26 @@
+                 list.take_coming();
+             }
+         }
++        // Only detached lists are stable before the submission lock. An
++        // aliased first list would expose the claimed prefix in more than
++        // one place in the stream, so let the ordinary walk handle it.
++        let prepare = detached && heap_order::prepare() && refresh_front()
++            && runs.first().is_some_and(|first| runs[1..].iter().all(|list| !std::ptr::eq(*first, *list)));
++        let measure = late && submission_timing();
++        let mut prepared_batch = prepare.then(|| {
++            let began = measure.then(std::time::Instant::now);
++            let mut batch = Batch::reused();
++            batch.prepare_front(runs, parts);
++            note_refresh_prep(2, began);
++            batch
++        });
+         let called = std::time::Instant::now();
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::submission_begins();
+         // One submission at a time from preparation to copy-back: snapshots
+         // and the ranges shaders write are per host copy, not per submission.
+         let mut stage = crate::timeline::span("submit: the submission lock");
+-        let mut sub_timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
++        let mut sub_timing = measure.then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+         let mut next = |name| {
+             stage.next(name);
+             if let Some(timing) = &mut sub_timing {
+@@ -11531,6 +11548,10 @@
+             }
+         };
+         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        let lock_acquired = measure.then(std::time::Instant::now);
++        if let Some(acquired) = lock_acquired {
++            REFRESH_PREP_NS[0].fetch_add((acquired - called).as_nanos() as u64, Ordering::Relaxed);
++        }
+         // What goes to the queue from here goes behind what was published
+         // (with `DARNER_SUBMIT_SPLIT` unset nothing ever is, and this
+         // returns at once).
+@@ -11541,10 +11562,20 @@
+         // buffer passes found, once the passes this submission's lists may
+         // have skipped have ended, go in front of its first list's steps,
+         // before anything plans or asks about them (`heap_order`).
+-        if let Some(first) = runs.first()
++        let prefix = if let Some(first) = runs.first()
+             && heap_order::on()
+         {
+-            heap_order::take_into(first);
++            heap_order::take_into(first, prepare)
++        } else {
++            Vec::new()
++        };
++        if let Some(batch) = &mut prepared_batch {
++            let began = measure.then(std::time::Instant::now);
++            if !prefix.is_empty() {
++                batch.prepend_front(&prefix);
++            }
++            batch.front_spans.retain(|span| span.1 < span.2);
++            note_refresh_prep(3, began);
+         }
+         next("submit: upscaling bookkeeping");
+         // Upscalings these lists recorded, in submission order: the next
+@@ -11572,13 +11603,15 @@
+         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+         let ahead = Split::begin();
+         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+-        let mut batch = Batch::reused();
++        let mut batch = prepared_batch.unwrap_or_else(Batch::reused);
+         // `DARNER_SUBMIT_PIPE=1`: single-source `GetWriteWatch` collector
+         // thread overlapped with `card_steps` / `sweep` below. Supersedes
+         // `DARNER_ASK_FIRST` when enabled so two threads never race `ask_once`.
+         let pipe_early = late && watch_pipe::on() && crate::watch::once() && !upcheck::on();
+         let mut early_watch = if pipe_early {
+-            batch.copy_spans(runs);
++            if !prepare {
++                batch.gather_copy_spans(runs, measure);
++            }
+             let Batch { spans, ranges, .. } = &mut batch;
+             ranges.clear();
+             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+@@ -11594,7 +11627,9 @@
+         // thread of its own, beside the planning and the look at flights
+         // below; it is waited for where it was made before.
+         let asked_first = (!pipe_early && late && crate::watch::first() && !upcheck::on()).then(|| {
+-            batch.copy_spans(runs);
++            if !prepare {
++                batch.gather_copy_spans(runs, measure);
++            }
+             let Batch { spans, ranges, .. } = &mut batch;
+             ranges.clear();
+             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+@@ -11688,6 +11723,12 @@
+             None => runs,
+         };
+         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
++        // Without an early asking, this fallback used to discover its
++        // spans on the first walk of the completed list stream.
++        if prepare && own.is_some() && !crate::watch::once() && asked_first.is_none() {
++            batch.spans.clear();
++            batch.spans_at.clear();
++        }
+         // The plan for two queues: the textures' states before the preludes
+         // move them.
+         let probe = two_queues::on().then(|| two_queues::probe(runs));
+@@ -11772,7 +11813,9 @@
+         // (`DARNER_ASK_ONCE`): per copy, the span of its refreshed ranges.
+         if crate::watch::once() {
+             if (!pipe_early && asked_first.is_none()) || own.is_some() {
+-                batch.copy_spans(runs);
++                if !prepare || own.is_some() {
++                    batch.gather_copy_spans(runs, measure);
++                }
+                 let Batch { spans, ranges, .. } = &mut batch;
+                 ranges.clear();
+                 ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+@@ -11838,7 +11881,13 @@
+         send::onepass_open(self);
+         next("submit: refreshes ahead of writes");
+         if refresh_front() {
+-            batch.refresh_front(runs, &parts);
++            // A list built under the lock for card steps changes the list
++            // stream and its part indices. Use the original walk for it.
++            let applies = prepare && own.is_none();
++            if measure && prepare {
++                REFRESH_PREP_COUNTS[usize::from(!applies)].fetch_add(1, Ordering::Relaxed);
++            }
++            batch.refresh_front(runs, &parts, applies, measure);
+         } else if ahead_of_writes() {
+             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+         }
+@@ -12115,6 +12164,7 @@
+                 texture_back_ranges,
+                 writes,
+                 handoff: Some(Box::new(handoff)),
++                lock_acquired,
+             };
+             batch.give_back();
+             working(was_working);
+@@ -12212,6 +12262,7 @@
+                 texture_back_ranges,
+                 writes,
+                 handoff: None,
++                lock_acquired,
+             };
+             batch.give_back();
+             working(was_working);
+@@ -15547,6 +15598,21 @@
+     }
+ }
+
++// Late submissions measured through the caller's unlock: acquisition wait,
++// hold, static preparation before the lock, and preparation inside it.
++static REFRESH_PREP_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++static REFRESH_PREP_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++fn note_refresh_prep(slot: usize, began: Option<std::time::Instant>) {
++    if let Some(began) = began {
++        REFRESH_PREP_NS[slot].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    }
++}
++
++fn note_submit_hold(acquired: Option<std::time::Instant>) {
++    note_refresh_prep(1, acquired);
++}
++
+ /// The split of the submitting thread's work, per frame, for the frame-rate
+ /// line, in every build: what its submissions spent where (the parts add up
+ /// to the first number; refreshes and copies are inside the lists' steps),
+@@ -15560,6 +15626,16 @@
+     crate::backing::line(frames);
+     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+     let after = take(&AFTER_SEND, &AFTER_SEND_TAKEN) as f64 / 1e6 / frames;
++    let [mutex_wait, mutex_hold, prelock, locked] =
++        REFRESH_PREP_NS.each_ref().map(|value| value.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
++    let [prepared, fallback] = REFRESH_PREP_COUNTS.each_ref().map(|value| value.swap(0, Ordering::Relaxed));
++    if mutex_hold > 0.0 {
++        tracing::info!(
++            "heap refresh timing per frame: {mutex_wait:.3} ms mutex wait, {mutex_hold:.3} ms mutex hold, \
++             {prelock:.3} ms static preparation before lock, {locked:.3} ms refresh preparation under lock; \
++             {prepared} prepared submissions, {fallback} full-walk fallbacks"
++        );
++    }
+     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
+     if all + after <= 0.0 {
+         return;
+@@ -15807,6 +15883,11 @@
+     /// (indexes [`Batch::spans`] so no `Arc<Shadow>` is cloned or dropped).
+     front_dirty: Vec<(usize, usize, usize)>,
+     front_given: Vec<u32>,
++    /// Static plan scratch. The prefix is claimed only after taking the
++    /// submission lock. Neither buffer caches a memory freshness result.
++    prep_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
++    prep_front: Vec<(usize, usize, usize)>,
++    prep_textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+     /// `(copy, first byte)` of the 64 KiB blocks this submission leaves on the
+     /// card (`crate::gpu_owned`).
+@@ -15995,6 +16076,7 @@
+     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+     let mut given: Vec<u32> = Vec::new();
+     front_spans_into(steps, &mut at, &mut spans, &mut given);
++    spans.retain(|s| s.1 < s.2);
+     spans
+ }
+
+@@ -16039,7 +16121,6 @@
+             Touch::Title | Touch::Nothing => {}
+         }
+     }
+-    spans.retain(|s| s.1 < s.2);
+ }
+
+ /// What a step is to the copies' refreshes, for [`written_spans`].
+@@ -16215,6 +16296,9 @@
+         self.front_spans.clear();
+         self.front_dirty.clear();
+         self.front_given.clear();
++        self.prep_spans.clear();
++        self.prep_front.clear();
++        self.prep_textures.clear();
+         self.gpu_writes_seen.clear();
+         self.gpu_owned.clear();
+         self.declared.clear();
+@@ -16259,25 +16343,92 @@
+                 let Step::Refresh(shadow, address, len) = step else {
+                     continue;
+                 };
+-                let (from, to) = (*address, *address + *len);
+-                let key = std::sync::Arc::as_ptr(shadow) as usize;
+-                let at = if last.0 == key && key != 0 {
+-                    last.1
+-                } else {
+-                    match self.spans_at.entry(key) {
+-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+-                        std::collections::hash_map::Entry::Vacant(place) => {
+-                            place.insert(self.spans.len());
+-                            self.spans.push((shadow.clone(), from, to));
+-                            self.spans.len() - 1
+-                        }
+-                    }
+-                };
+-                last = (key, at);
+-                let span = &mut self.spans[at];
+-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
+-            }
+-        }
++                self.note_copy_span(shadow, *address, *address + *len, &mut last);
++            }
++        }
++    }
++
++    fn gather_copy_spans(&mut self, runs: &[&HostList], measure: bool) {
++        let began = measure.then(std::time::Instant::now);
++        self.copy_spans(runs);
++        note_refresh_prep(3, began);
++    }
++
++    fn note_copy_span(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize, last: &mut (usize, usize)) {
++        let key = std::sync::Arc::as_ptr(shadow) as usize;
++        let at = if last.0 == key && key != 0 {
++            last.1
++        } else {
++            *self.spans_at.entry(key).or_insert_with(|| {
++                let at = self.spans.len();
++                self.spans.push((shadow.clone(), from, to));
++                at
++            })
++        };
++        *last = (key, at);
++        let span = &mut self.spans[at];
++        (span.1, span.2) = (span.1.min(from), span.2.max(to));
++    }
++
++    /// Geometry only. Each deferred list is detached and its pending heap
++    /// work has been joined. A newly claimed prefix can still precede it.
++    fn prepare_front(&mut self, runs: &[&HostList], parts: &[usize]) {
++        let mut last = (0, 0);
++        for (n, list) in runs.iter().enumerate() {
++            self.plan_front_steps(&list.deferred().copies, parts.contains(&n), &mut last);
++        }
++        self.fold_front_steps();
++    }
++
++    fn plan_front_steps(&mut self, steps: &[Step], part: bool, last: &mut (usize, usize)) {
++        if part {
++            self.touches.push(Touch::Part);
++        }
++        for step in steps {
++            match step {
++                Step::Refresh(shadow, from, len) => {
++                    let to = *from + *len;
++                    self.note_copy_span(shadow, *from, to, last);
++                    self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *from, to));
++                }
++                Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
++                Step::Texture(staging) if wide_textures() => self.prep_textures.push(staging.clone()),
++                _ => {}
++            }
++        }
++    }
++
++    fn fold_front_steps(&mut self) {
++        front_spans_into(self.touches.drain(..), &mut self.front_at, &mut self.front_spans, &mut self.front_given);
++    }
++
++    /// The claimed steps contain only refreshes, before any original step.
++    /// The local fold already decided which intervals were before a shader
++    /// write in their part. A prefix cannot change that decision, but its
++    /// spans come first in both existing coverage tables. The actual steps
++    /// stay separate and in order, including the originating list's copy.
++    fn prepend_front(&mut self, prefix: &[heap_order::Region]) {
++        let mut tail = std::mem::take(&mut self.prep_spans);
++        std::mem::swap(&mut tail, &mut self.spans);
++        self.spans_at.clear();
++        let mut last = (0, 0);
++        for (shadow, from, to) in prefix {
++            self.note_copy_span(shadow, *from, *to, &mut last);
++        }
++        for (shadow, from, to) in &tail {
++            self.note_copy_span(shadow, *from, *to, &mut last);
++        }
++        tail.clear();
++        self.prep_spans = tail;
++
++        std::mem::swap(&mut self.front_spans, &mut self.prep_front);
++        let front = prefix.iter().map(|(shadow, from, to)| (std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
++        front_spans_into(
++            front.chain(self.prep_front.drain(..)).map(|(key, from, to)| Touch::Refresh(key, from, to)),
++            &mut self.front_at,
++            &mut self.front_spans,
++            &mut self.front_given,
++        );
+     }
+
+     /// [`stale_under_flights`] of the submission's refreshes, from
+@@ -16446,7 +16597,17 @@
+
+     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
+     /// submission beginning at each of `parts`.
+-    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
++    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], prepared: bool, measure: bool) {
++        let began = measure.then(std::time::Instant::now);
++        if prepared {
++            let mut due = std::mem::take(&mut self.prep_textures);
++            due.retain(|staging| self.texture_due_staging(staging));
++            note_refresh_prep(3, began);
++            self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
++            due.clear();
++            self.prep_textures = due;
++            return;
++        }
+         // The copies refreshed, by address: as the submission's one asking
+         // found them, or found here.
+         if self.spans.is_empty() {
+@@ -16479,6 +16640,8 @@
+             &mut self.front_spans,
+             &mut self.front_given,
+         );
++        self.front_spans.retain(|s| s.1 < s.2);
++        note_refresh_prep(3, began);
+         self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
+     }
+
+@@ -23047,6 +23210,134 @@
+         crate::watch::ask_once_end();
+     }
+
++    #[test]
++    fn prepared_front_matches_original_order_and_coverage() {
++        use super::{Step, Touch, front_spans};
++        let make = |start| Shadow::unbacked(start, std::ptr::null_mut(), PAGE as u64, false);
++        let a = make(0x1_0000_0000);
++        let b = make(0x1_0001_0000);
++        let c = make(0x1_0002_0000);
++        let key = |shadow: &Arc<Shadow>| Arc::as_ptr(shadow) as usize;
++        let (a0, b0, c0) = (0x1_0000_0000, 0x1_0001_0000, 0x1_0002_0000);
++        let prefix = [Step::Refresh(c.clone(), c0 + 12, 12), Step::Refresh(a.clone(), a0 + 10, 10)];
++        let first = [
++            Step::Refresh(b.clone(), b0 + 2, 4),
++            Step::Refresh(a.clone(), a0 + 16, 9), // Partial overlap with the prefix.
++            Step::GpuWrite(a.clone(), a0 + 24, 56),
++            Step::Refresh(a.clone(), a0 + 32, 48), // Stays around the write.
++            Step::GpuWrite(c.clone(), c0, 128),
++            Step::Refresh(c.clone(), c0 + 112, 8), // Only the prefix is eligible.
++        ];
++        let second = [Step::Refresh(a.clone(), a0 + 26, 6)]; // Next part sees earlier title bytes.
++        let project = |step: &Step| match step {
++            Step::Refresh(shadow, at, len) => Touch::Refresh(key(shadow), *at, *at + *len),
++            Step::GpuWrite(shadow, ..) => Touch::Write(key(shadow)),
++            _ => Touch::Nothing,
++        };
++        let reference = front_spans(
++            std::iter::once(Touch::Part)
++                .chain(prefix.iter().chain(&first).map(project))
++                .chain(std::iter::once(Touch::Part))
++                .chain(second.iter().map(project)),
++        );
++        let mut batch = Batch::default();
++        let mut last = (0, 0);
++        batch.plan_front_steps(&first, true, &mut last);
++        batch.plan_front_steps(&second, true, &mut last);
++        batch.fold_front_steps();
++        batch.prepend_front(&super::heap_order::regions_for(&prefix));
++        batch.front_spans.retain(|span| span.1 < span.2);
++        assert_eq!(batch.front_spans, reference);
++        assert_eq!(reference, [(key(&c), c0 + 12, c0 + 24), (key(&a), a0 + 10, a0 + 32), (key(&b), b0 + 2, b0 + 6)]);
++        let ordered: Vec<_> = batch.spans.iter().map(|(shadow, from, to)| (key(shadow), *from, *to)).collect();
++        // The write-watch coverage also includes deferred refreshes after writes.
++        assert_eq!(ordered, [(key(&c), c0 + 12, c0 + 120), (key(&a), a0 + 10, a0 + 80), (key(&b), b0 + 2, b0 + 6)]);
++        assert_eq!(batch.spans_at[&key(&a)], 1);
++    }
++
++    #[test]
++    fn prepared_heap_claim_and_origin_refresh_after_title_rewrite() {
++        use super::{Step, heap_order};
++        use crate::texture::hoist::Hoist;
++        use std::time::Duration;
++        let _view = crate::watch::one_view_test();
++        let _one = one_submission();
++        let run = |prepared| {
++            let start = title(2 * PAGE, false);
++            let data = memory(2 * PAGE);
++            let copy = Shadow::unbacked(start as u64, data, (2 * PAGE) as u64, false);
++            // SAFETY: both pages of the title and copy are owned by this test.
++            unsafe { std::ptr::write_bytes(start as *mut u8, 0x33, 2 * PAGE) };
++            copy.update(start, 2 * PAGE);
++            let refreshes = [
++                (copy.clone(), start as u64, (start + PAGE + 16) as u64),
++                (copy.clone(), (start + PAGE) as u64, (start + PAGE + 64) as u64),
++            ];
++            let origin_steps = [
++                Step::Refresh(copy.clone(), start, PAGE + 16),
++                Step::Refresh(copy.clone(), start + PAGE, 64),
++            ];
++            let queue = Hoist::new();
++            let open = queue.open_detached();
++            queue.push(heap_order::Pass::new(&refreshes[..1], prepared));
++            queue.push(heap_order::Pass::new(&refreshes[1..], prepared));
++            queue.push(heap_order::Pass::new(&[(copy.clone(), start as u64, start as u64)], prepared));
++            drop(open);
++            let mut claimed = queue.take(Duration::ZERO);
++            assert!(!claimed.timed_out);
++            let (prefix, bytes, regions) = heap_order::steps(&mut claimed.items, prepared);
++            let geometry: Vec<_> = prefix.iter().map(|step| match step {
++                Step::Refresh(shadow, from, len) => {
++                    assert!(Arc::ptr_eq(shadow, &copy));
++                    (*from - start, *len)
++                }
++                _ => panic!("unexpected queued step"),
++            }).collect();
++            assert_eq!(geometry, [(0, PAGE + 16), (PAGE, 64)]);
++            assert_eq!(bytes, (PAGE + 16 + 64) as u64, "claimed bytes count each original step");
++            assert!(queue.take(Duration::ZERO).items.is_empty());
++
++            let mut origin = Batch::default();
++            if prepared {
++                origin.plan_front_steps(&origin_steps, false, &mut (0, 0));
++                origin.fold_front_steps();
++            }
++            let mut claimant = Batch::default();
++            if prepared {
++                claimant.prepend_front(&regions);
++            } else {
++                claimant.plan_front_steps(&prefix, false, &mut (0, 0));
++                claimant.fold_front_steps();
++            }
++            let refresh = |batch: &mut Batch| {
++                crate::watch::ask_once(&[(start, start + PAGE + 64)]);
++                batch.refresh_front_spans::<()>(&mut [], |_| 0, &|_| {});
++                crate::watch::ask_once_end();
++                batch.front_dirty.iter().map(|&(_, from, to)| to - from).sum::<usize>()
++            };
++            // SAFETY: writes and reads are within the test's title and its copy.
++            unsafe { ((start + PAGE + 8) as *mut u32).write_volatile(0x1122_3344) };
++            let first = refresh(&mut claimant);
++            // SAFETY: the preceding refresh prepared the test's CPU mirror.
++            assert_eq!(unsafe { (data.add(PAGE + 8) as *const u32).read() }, 0x1122_3344);
++            // SAFETY: a CPU rewrite to a watched page between the two submissions.
++            unsafe { ((start + PAGE + 8) as *mut u32).write_volatile(0x5566_7788) };
++            if !prepared {
++                origin.plan_front_steps(&origin_steps, false, &mut (0, 0));
++                origin.fold_front_steps();
++            }
++            let second = refresh(&mut origin);
++            let idle = refresh(&mut origin);
++            assert_eq!((first, second, idle), (PAGE + 64, PAGE + 64, 0));
++            // SAFETY: read the allocated mirror, including the bytes outside the refresh.
++            unsafe { std::slice::from_raw_parts(data, 2 * PAGE).to_vec() }
++        };
++        let before = run(false);
++        let after = run(true);
++        assert_eq!(before, after);
++        assert_eq!(u32::from_ne_bytes(after[PAGE + 8..PAGE + 12].try_into().unwrap()), 0x5566_7788);
++    }
++
+     /// Synthetic `Batch::refresh_front_spans` microbenchmark: 30 submissions
+     /// per frame × 200 spans per submission (6,000 spans/frame), ~83% clean
+     /// no-op spans and ~17% dirty spans, across 40 frames (5 warmup + 35
+--- a/crates/darner-gpu/src/host/heap_order.rs
++++ b/crates/darner-gpu/src/host/heap_order.rs
+@@ -30,8 +30,17 @@
+ use std::sync::atomic::AtomicU64;
+
+ /// The refreshes one pass found.
+-pub(crate) struct Pass {
+-    refreshes: Vec<aside::Refresh>,
++pub(crate) struct Pass(PassSteps);
++
++pub(super) type Region = (std::sync::Arc<crate::shadow::Shadow>, usize, usize);
++
++enum PassSteps {
++    Raw(Vec<aside::Refresh>),
++    Prepared { steps: Vec<Step>, bytes: u64, regions: Vec<Region> },
++}
++
++pub(super) fn prepare() -> bool {
++    crate::asked_for!("DARNER_PREPARE_HEAP_REFRESH")
+ }
+
+ static QUEUED: Hoist<Pass> = Hoist::new();
+@@ -75,31 +84,90 @@
+     if !refreshes.is_empty() {
+         STATS[0].fetch_add(1, Ordering::Relaxed);
+         STATS[1].fetch_add(refreshes.len() as u64, Ordering::Relaxed);
+-        QUEUED.push(Pass { refreshes: refreshes.to_vec() });
++        QUEUED.push(Pass::new(refreshes, prepare()));
+     }
+     drop(open);
+ }
+
++impl Pass {
++    pub(super) fn new(refreshes: &[aside::Refresh], prepare: bool) -> Self {
++        Self(if prepare {
++            let mut steps = Vec::with_capacity(refreshes.len());
++            let bytes = append_steps(refreshes, &mut steps);
++            let regions = regions_for(&steps);
++            PassSteps::Prepared { steps, bytes, regions }
++        } else {
++            PassSteps::Raw(refreshes.to_vec())
++        })
++    }
++}
++
+ /// The steps of what `passes` found, in the order found, and their bytes.
+-fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
++fn append_steps(refreshes: &[aside::Refresh], steps: &mut Vec<Step>) -> u64 {
+     let mut bytes = 0;
+-    let steps = passes
+-        .iter()
+-        .flat_map(|p| &p.refreshes)
+-        .filter(|(_, from, to)| to > from)
+-        .map(|(shadow, from, to)| {
+-            bytes += to - from;
+-            Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)
+-        })
+-        .collect();
+-    (steps, bytes)
++    steps.extend(refreshes.iter().filter(|(_, from, to)| to > from).map(|(shadow, from, to)| {
++        bytes += to - from;
++        Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)
++    }));
++    bytes
++}
++
++/// Coverage only, within one pass of refreshes. Keep the original steps
++/// even when ranges overlap: their ordering and accounted bytes are exact.
++pub(super) fn regions_for(steps: &[Step]) -> Vec<Region> {
++    let mut regions: Vec<Region> = Vec::new();
++    let mut by_copy: ByCopy<usize> = ByCopy::default();
++    for step in steps {
++        if let Step::Refresh(shadow, at, len) = step {
++            let key = std::sync::Arc::as_ptr(shadow) as usize;
++            let index = *by_copy.entry(key).or_insert_with(|| {
++                let index = regions.len();
++                regions.push((shadow.clone(), *at, *at + *len));
++                index
++            });
++            let region = &mut regions[index];
++            region.1 = region.1.min(*at);
++            region.2 = region.2.max(*at + *len);
++        }
++    }
++    regions
++}
++
++pub(super) fn steps(passes: &mut [Pass], collect_regions: bool) -> (Vec<Step>, u64, Vec<Region>) {
++    let mut steps = Vec::new();
++    let mut bytes = 0;
++    let mut regions = Vec::new();
++    for pass in passes {
++        match &mut pass.0 {
++            PassSteps::Raw(refreshes) => {
++                debug_assert!(!collect_regions);
++                bytes += append_steps(refreshes, &mut steps);
++            }
++            PassSteps::Prepared { steps: prepared, bytes: size, regions: planned } => {
++                bytes += *size;
++                if steps.is_empty() {
++                    steps = std::mem::take(prepared);
++                } else {
++                    steps.append(prepared);
++                }
++                if collect_regions {
++                    if regions.is_empty() {
++                        regions = std::mem::take(planned);
++                    } else {
++                        regions.append(planned);
++                    }
++                }
++            }
++        }
++    }
++    (steps, bytes, regions)
+ }
+
+ /// At a submission, under its lock, before anything looks at its steps:
+ /// what passes queued (waiting for those this submission's lists may have
+ /// skipped) goes in front of `first`'s steps.
+-pub(crate) fn take_into(first: &HostList) {
+-    let taken = QUEUED.take(crate::texture::hoist::wait_limit());
++pub(super) fn take_into(first: &HostList, collect_regions: bool) -> Vec<Region> {
++    let mut taken = QUEUED.take(crate::texture::hoist::wait_limit());
+     let us = taken.waited.as_micros() as u64;
+     if us > 0 {
+         STATS[5].fetch_add(1, Ordering::Relaxed);
+@@ -108,13 +176,15 @@
+     }
+     STATS[8].fetch_add(u64::from(taken.timed_out), Ordering::Relaxed);
+     if taken.items.is_empty() {
+-        return;
+-    }
+-    let (steps, bytes) = steps(&taken.items);
+-    STATS[2].fetch_add(taken.items.len() as u64, Ordering::Relaxed);
++        return Vec::new();
++    }
++    let passes = taken.items.len();
++    let (steps, bytes, regions) = steps(&mut taken.items, collect_regions);
++    STATS[2].fetch_add(passes as u64, Ordering::Relaxed);
+     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
+     STATS[4].fetch_add(bytes, Ordering::Relaxed);
+     first.deferred().copies.splice(0..0, steps);
++    regions
+ }
+
+ /// The five-second line (when on).
